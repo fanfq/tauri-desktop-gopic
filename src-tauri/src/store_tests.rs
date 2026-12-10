@@ -287,3 +287,44 @@ fn kodo_defaults_and_validation_use_product_name() {
     p.endpoint = "https://up-z0.qiniup.com".into();
     assert!(p.validate_upload().unwrap_err().contains("Kodo"));
 }
+
+#[test]
+fn cloud_covers_share_cache_stats_and_clear_invalidates_pending_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path().to_path_buf()).unwrap();
+    let path = store.cache_dir().join("cloud-cover-test.jpg");
+    let generation = store.cover_generation();
+    store.save_cloud_cover(generation, &path, b"cover").unwrap();
+    let summary = store.cache_summary().unwrap();
+    assert_eq!(summary.file_count, 1);
+    assert_eq!(summary.total_bytes, 5);
+    store.clear_cache().unwrap();
+    assert!(!path.exists());
+    assert!(store.save_cloud_cover(generation, &path, b"late").is_err());
+    assert_eq!(store.cache_summary().unwrap().file_count, 0);
+}
+
+#[test]
+fn cloud_metadata_persists_and_clearing_rejects_stale_sync() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path().to_path_buf()).unwrap();
+    let file = store.cache_dir().join("cloud-meta-test.json");
+    let first = store.cloud_metadata_stamp();
+    let second = store.cloud_metadata_stamp();
+    store
+        .save_cloud_metadata(second, &file, &vec!["new"])
+        .unwrap();
+    store
+        .save_cloud_metadata(first, &file, &vec!["old"])
+        .unwrap();
+    let reopened = Store::open(dir.path().to_path_buf()).unwrap();
+    assert_eq!(
+        reopened.read_cloud_metadata::<Vec<String>>(&file),
+        Some(vec!["new".into()])
+    );
+    store.clear_cache().unwrap();
+    store
+        .save_cloud_metadata(second, &file, &vec!["late"])
+        .unwrap();
+    assert!(store.read_cloud_metadata::<Vec<String>>(&file).is_none());
+}

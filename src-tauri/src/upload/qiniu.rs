@@ -19,10 +19,16 @@ pub(super) async fn upload(
     profile: &Profile,
     file: &Prepared,
     key: &str,
+    create_only: bool,
     progress: Progress,
 ) -> Result<String, String> {
     let endpoint = naming::endpoint(&profile.endpoint)?;
-    let token = signing::qiniu_token(profile, key, chrono::Utc::now().timestamp() + 3600)?;
+    let token = signing::qiniu_token(
+        profile,
+        key,
+        chrono::Utc::now().timestamp() + 3600,
+        create_only,
+    )?;
     if file.size_bytes > MULTIPART_THRESHOLD {
         let progress = multipart_progress(file.size_bytes, progress);
         let mut in_flight = FuturesUnordered::new();
@@ -103,7 +109,9 @@ pub(super) async fn upload(
             .send()
             .await
             .map_err(network_error)?;
-        let body = response_text(checked(response, "Kodo 合并分块").await?).await?;
+        let body =
+            response_text(super::checked_write(response, "Kodo 合并分块", create_only).await?)
+                .await?;
         let json: serde_json::Value =
             serde_json::from_str(&body).map_err(|_| "Kodo 合并响应格式无效")?;
         if !json.is_object() || json.get("error").is_some() {
@@ -125,7 +133,8 @@ pub(super) async fn upload(
             .send()
             .await
             .map_err(network_error)?;
-        let body = response_text(checked(response, "Kodo 上传").await?).await?;
+        let body =
+            response_text(super::checked_write(response, "Kodo 上传", create_only).await?).await?;
         let json: serde_json::Value =
             serde_json::from_str(&body).map_err(|_| "Kodo 上传响应格式无效")?;
         if !json.is_object() || json.get("error").is_some() {

@@ -202,6 +202,11 @@ export interface UploadTask {
   taskId: string;
   name: string;
   path: string;
+  folderRetry?: {
+    taskId: string;
+    objectKey: string;
+    destination: string;
+  } | null;
   profileId: string;
   status: "queued" | "uploading" | "done" | "error";
   /** 本机限尺寸缩略图；兼容旧版本未携带此字段的进度事件。 */

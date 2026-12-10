@@ -40,7 +40,7 @@ export function useNativeApp(notify: Notify) {
     [notify],
   );
   const upload = useCallback(
-    async (paths: string[]) => {
+    async (paths: string[], retryTask?: UploadTask) => {
       if (!paths.length) return;
       if (activeBatch.current) {
         notify("当前批次仍在上传，请稍后添加文件");
@@ -52,9 +52,11 @@ export function useNativeApp(notify: Notify) {
         // 等待尚未落盘的压缩/命名编辑，确保这批上传采用用户刚保存的设置。
         await store.current.flush();
         const settings = store.current.get()?.settings;
-        const profile =
-          settings?.profiles.find((p) => p.id === settings.activeProfileId) ??
-          settings?.profiles.find((p) => p.enabled);
+        const profile = retryTask
+          ? settings?.profiles.find((p) => p.id === retryTask.profileId)
+          : (settings?.profiles.find(
+              (p) => p.id === settings.activeProfileId,
+            ) ?? settings?.profiles.find((p) => p.enabled));
         if (!isProfileConfigured(profile)) {
           notify("请先启用并完成云服务配置");
           return;
@@ -63,12 +65,15 @@ export function useNativeApp(notify: Notify) {
           paths,
           profile!.id,
           crypto.randomUUID(),
+          retryTask?.folderRetry,
         );
         await refresh();
         notify(
           result.failed
             ? `上传完成：成功 ${result.records.length} 项，失败 ${result.failed} 项`
-            : `已上传 ${result.records.length} 个文件`,
+            : result.records.length
+              ? `已上传 ${result.records.length} 个文件`
+              : "没有可上传的文件，空目录已跳过",
         );
       } catch (failure) {
         report(failure);

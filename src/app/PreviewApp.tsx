@@ -1,3 +1,4 @@
+import { GallerySourceSwitch } from "../components/GallerySourceSwitch";
 import { CloudProviderCount } from "../components/CloudProviderCount";
 import { Select } from "../components/Select";
 import { useEffect, useRef, useState } from "react";
@@ -21,7 +22,7 @@ import {
 } from "@phosphor-icons/react";
 import { Modal, type Notify } from "../components/UI";
 import { Upload } from "../pages/Upload";
-import { Gallery } from "../pages/Gallery";
+import { PreviewGallery } from "../preview/CloudGallery";
 import { CloudPage } from "../pages/Cloud";
 import { Settings } from "../pages/Settings";
 import {
@@ -49,11 +50,19 @@ const subtitles: Record<Page, string> = {
   settings: "按你的习惯，设置 GoPic",
 };
 export default function PreviewApp() {
-  const [page, setPage] = useState<Page>("upload");
+  // 分享深链接时直接进入图库，默认入口仍是上传页。
+  const startInGallery =
+    new URLSearchParams(window.location.search).get("view") === "cloud-gallery";
+  const [page, setPage] = useState<Page>(startInGallery ? "gallery" : "upload");
+  const [cloudGallery, setCloudGallery] = useState(false);
   const [provider, setProvider] = useState<ProviderId>("r2");
   const [profiles, setProfiles] = useState(initialProfiles);
   const [activeId, setActiveId] = useState("r2-main");
   const [images, setImages] = useState(initialFiles);
+  // 模拟删除与本地记录分开保存，切页或刷新列表后仍保留当前预览会话的结果。
+  const [deletedCloudFiles, setDeletedCloudFiles] = useState<
+    ReadonlySet<string>
+  >(() => new Set());
   const [scene, setScene] = useState<Scene>("normal");
   const [theme, setTheme] = useState<"light" | "dark" | "system">("system");
   const [previewPanel, setPreviewPanel] = useState(false);
@@ -92,6 +101,8 @@ export default function PreviewApp() {
   const reset = () => {
     setProfiles(initialProfiles);
     setImages(initialFiles);
+    setCloudGallery(false);
+    setDeletedCloudFiles(new Set());
     setActiveId("r2-main");
     setScene("normal");
     setCompression({ enabled: false, threshold: 1, quality: 70 });
@@ -132,6 +143,8 @@ export default function PreviewApp() {
               <button
                 className={`nav-item ${page === n.id ? "active" : ""}`}
                 onClick={() => {
+                  if (n.id === "gallery" && page !== "gallery")
+                    setCloudGallery(false);
                   setPage(n.id);
                   setPreviewPanel(false);
                 }}
@@ -193,6 +206,12 @@ export default function PreviewApp() {
             <p>{subtitles[page]}</p>
           </div>
           <div className="header-actions flex items-center gap-4 narrow:gap-2">
+            {page === "gallery" && (
+              <GallerySourceSwitch
+                cloud={cloudGallery}
+                onChange={setCloudGallery}
+              />
+            )}
             {(page === "upload" || page === "gallery") && (
               <Select
                 label="默认云服务"
@@ -254,7 +273,18 @@ export default function PreviewApp() {
             />
           </div>
           {page === "gallery" && (
-            <Gallery
+            <PreviewGallery
+              cloud={cloudGallery}
+              deleted={deletedCloudFiles}
+              onDelete={(profileId, ids) =>
+                setDeletedCloudFiles(
+                  (current) =>
+                    new Set([
+                      ...current,
+                      ...ids.map((id) => `${profileId}:${id}`),
+                    ]),
+                )
+              }
               images={images}
               setImages={setImages}
               profile={active}

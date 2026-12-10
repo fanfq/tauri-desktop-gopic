@@ -82,7 +82,7 @@ fn s3_urls_and_signatures_encode_once_and_sort_queries() {
 fn qiniu_token_keeps_padding_and_scopes_object() {
     use base64::Engine;
     let p = profile("https://up.example.com", "qiniu");
-    let token = signing::qiniu_token(&p, "files/a.txt", 123).unwrap();
+    let token = signing::qiniu_token(&p, "files/a.txt", 123, false).unwrap();
     let parts: Vec<_> = token.split(':').collect();
     assert_eq!(parts[0], "access");
     let policy: serde_json::Value = serde_json::from_slice(
@@ -524,4 +524,376 @@ fn bitiful_validates_and_signs_both_addressing_styles_with_s3_scope() {
     }
     p.secret.clear();
     assert!(validate(&p).is_err());
+}
+
+#[tokio::test]
+async fn cloud_listing_refresh_uses_metadata_and_cover_cache_tracks_version() {
+    use super::cloud::{cover, delete, export, list, stats};
+    use std::io::Cursor;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let xml = |etag: &str| {
+        format!(
+            "<ListBucketResult><EncodingType>url</EncodingType><IsTruncated>false</IsTruncated><Contents><Key>folder%2Fcover.png</Key><Size>64</Size><ETag>&quot;{etag}&quot;</ETag><LastModified>2026-12-10T00:00:00Z</LastModified></Contents></ListBucketResult>"
+        )
+    };
+    let mut image = Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(640, 320)
+        .write_to(&mut image, image::ImageFormat::Png)
+        .unwrap();
+    let image = image.into_inner();
+    let responses = [
+        xml("v1").into_bytes(),
+        xml("v1").into_bytes(),
+        image.clone(),
+        xml("v2").into_bytes(),
+        image,
+        b"original bytes".to_vec(),
+        vec![],
+    ];
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let service = tokio::spawn(async move {
+        let mut requests = Vec::new();
+        for response in responses {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 4096];
+            while !request.ends_with(b"\r\n\r\n") {
+                let len = socket.read(&mut chunk).await.unwrap();
+                assert_ne!(len, 0);
+                request.extend_from_slice(&chunk[..len]);
+            }
+            requests.push(String::from_utf8(request).unwrap());
+            socket
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        response.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            socket.write_all(&response).await.unwrap();
+        }
+        requests
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = crate::store::Store::open(dir.path().to_path_buf()).unwrap();
+    let profile = profile(&endpoint, "s3");
+    let generation = store.cover_generation();
+    let first = list(&profile, "folder/", None, false)
+        .await
+        .unwrap()
+        .files
+        .remove(0);
+    let totals = serde_json::to_value(stats(&profile, "").await.unwrap()).unwrap();
+    assert_eq!(totals["directories"]["folder/"]["bytes"], 64);
+    assert_eq!(store.cache_summary().unwrap().file_count, 0);
+    let first_cover = cover(&store, &profile, &first, generation).await.unwrap();
+    assert_eq!(image::open(&first_cover).unwrap().width(), 320);
+    assert_eq!(
+        cover(&store, &profile, &first, generation).await.unwrap(),
+        first_cover
+    );
+    let second = list(&profile, "folder/", None, false)
+        .await
+        .unwrap()
+        .files
+        .remove(0);
+    assert_ne!(
+        cover(&store, &profile, &second, generation).await.unwrap(),
+        first_cover
+    );
+    let destination = tempfile::tempdir().unwrap();
+    let mut selected = second.clone();
+    selected.bytes = 14;
+    let result = export(&profile, &[selected.clone(), selected], destination.path())
+        .await
+        .unwrap();
+    assert_eq!((result.exported, result.skipped, result.failed), (1, 1, 0));
+    assert_eq!(
+        std::fs::read(destination.path().join("cover.png")).unwrap(),
+        b"original bytes"
+    );
+    assert_eq!(std::fs::read_dir(destination.path()).unwrap().count(), 1);
+    delete(&profile, &second.key).await.unwrap();
+    let requests = service.await.unwrap();
+    assert!(
+        requests[0].starts_with("GET ")
+            && requests[0].contains("list-type=2")
+            && requests[0].contains("delimiter=%2F")
+    );
+    assert!(requests[1].contains("list-type=2") && !requests[1].contains("delimiter"));
+    assert!(requests[2].contains("if-match: \"v1\""));
+    assert!(requests[3].contains("list-type=2"));
+    assert!(requests[4].contains("if-match: \"v2\""));
+    assert!(requests[5].starts_with("GET ") && requests[5].contains("if-match: \"v2\""));
+    assert!(requests[6].starts_with("DELETE ") && requests[6].contains("/folder/cover.png "));
+}
+
+#[tokio::test]
+async fn folder_upload_keeps_relative_path_and_rejects_a_concurrent_object() {
+    let (endpoint, seen, server) = server(vec![
+        "HTTP/1.1 412 Precondition Failed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    ])
+    .await;
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("原图.Txt");
+    std::fs::write(&path, b"contents").unwrap();
+    let result = upload_target(
+        &profile(&endpoint, "s3"),
+        &Compression::default(),
+        "uuid",
+        &path,
+        Some("旅行 (2)/原图.Txt"),
+        |_, _| {},
+    )
+    .await;
+    assert!(result.err().unwrap().contains("已存在"));
+    server.await.unwrap();
+    let requests = seen.lock().unwrap();
+    assert!(requests[0].contains("/%E6%97%85%E8%A1%8C%20%282%29/%E5%8E%9F%E5%9B%BE.Txt"));
+    assert!(requests[0].to_lowercase().contains("if-none-match: *"));
+}
+
+#[tokio::test]
+async fn folder_root_allocation_checks_exact_keys_suffixes_and_same_batch_reservations() {
+    let (endpoint, seen, service) = server(vec![
+        response("200 OK", "<ListBucketResult><CommonPrefixes><Prefix>files/photos/</Prefix></CommonPrefixes></ListBucketResult>", ""),
+        response("200 OK", "<ListBucketResult><Contents><Key>files/photos(1)</Key><Size>0</Size></Contents></ListBucketResult>", ""),
+        response("200 OK", "<ListBucketResult><CommonPrefixes><Prefix>files/photos(2)-backup/</Prefix></CommonPrefixes></ListBucketResult>", ""),
+        response("200 OK", "<ListBucketResult><CommonPrefixes><Prefix>files/photos/</Prefix></CommonPrefixes></ListBucketResult>", ""),
+        response("200 OK", "<ListBucketResult><Contents><Key>files/photos(1)</Key><Size>0</Size></Contents></ListBucketResult>", ""),
+        response("200 OK", "<ListBucketResult/>", ""),
+    ]).await;
+    let local = tempfile::tempdir().unwrap();
+    let first = local.path().join("a/photos");
+    let second = local.path().join("b/photos");
+    let empty = local.path().join("empty");
+    std::fs::create_dir_all(first.join("子目录/empty")).unwrap();
+    std::fs::create_dir_all(&second).unwrap();
+    std::fs::create_dir(&empty).unwrap();
+    std::fs::write(first.join("子目录/原图.JPG"), b"a").unwrap();
+    std::fs::write(second.join("README"), b"b").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&first, first.join("cycle")).unwrap();
+    let inputs = folder::scan(
+        [first, second, empty]
+            .into_iter()
+            .map(|path| path.into_os_string().into_string().unwrap())
+            .collect(),
+    )
+    .await
+    .unwrap();
+    let jobs = folder::allocate(inputs, &profile(&endpoint, "s3")).await;
+    assert_eq!(jobs.len(), 2);
+    assert_eq!(
+        jobs[0].target.as_ref().unwrap().as_deref(),
+        Some("files/photos(2)/子目录/原图.JPG")
+    );
+    assert_eq!(
+        jobs[1].target.as_ref().unwrap().as_deref(),
+        Some("files/photos(3)/README")
+    );
+    service.await.unwrap();
+    let requests = seen.lock().unwrap();
+    assert!(requests[2].contains("prefix=files%2Fphotos%282%29"));
+    assert!(requests[5].contains("prefix=files%2Fphotos%283%29"));
+}
+
+#[tokio::test]
+async fn folder_png_compression_keeps_format_name_and_pixels() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("透明.PNG");
+    let pixels = image::RgbaImage::from_pixel(256, 256, image::Rgba([0, 100, 200, 20]));
+    let mut file = std::fs::File::create(&path).unwrap();
+    use image::{ImageEncoder, codecs::png::*};
+    PngEncoder::new_with_quality(
+        &mut file,
+        CompressionType::Uncompressed,
+        FilterType::NoFilter,
+    )
+    .write_image(pixels.as_raw(), 256, 256, image::ExtendedColorType::Rgba8)
+    .unwrap();
+    let prepared = prepare::prepare_with_format(
+        &path,
+        &Compression {
+            enabled: true,
+            threshold: 0.0,
+            quality: 70,
+        },
+        true,
+    )
+    .await
+    .unwrap();
+    let bytes = std::fs::read(prepared.source_path).unwrap();
+    assert!(prepared.size_bytes < file.metadata().unwrap().len());
+    assert_eq!(prepared.name, "透明.PNG");
+    assert_eq!(prepared.content_type, "image/png");
+    assert_eq!(
+        image::guess_format(&bytes).unwrap(),
+        image::ImageFormat::Png
+    );
+    assert_eq!(
+        image::load_from_memory(&bytes).unwrap().into_rgba8(),
+        pixels
+    );
+}
+
+#[tokio::test]
+async fn folder_multipart_conditions_the_completion_and_aborts_after_conflict() {
+    let (endpoint, seen, service) = server(vec![
+        response("200 OK", "<InitiateMultipartUploadResult><UploadId>folder-test</UploadId></InitiateMultipartUploadResult>", ""),
+        response("200 OK", "", "ETag: part\r\n"),
+        response("200 OK", "", "ETag: part\r\n"),
+        response("200 OK", "", "ETag: part\r\n"),
+        response("412 Precondition Failed", "", ""),
+        response("204 No Content", "", ""),
+    ]).await;
+    let file = tempfile::Builder::new().suffix(".bin").tempfile().unwrap();
+    file.as_file().set_len(MULTIPART_THRESHOLD + 1).unwrap();
+    let result = upload_target(
+        &profile(&endpoint, "bitiful"),
+        &Compression::default(),
+        "uuid",
+        file.path(),
+        Some("files/photos(1)/large.bin"),
+        |_, _| {},
+    )
+    .await;
+    assert!(result.err().unwrap().contains("已存在"));
+    service.await.unwrap();
+    let requests = seen.lock().unwrap();
+    assert!(
+        !requests[1..4]
+            .iter()
+            .any(|part| part.contains("if-none-match"))
+    );
+    assert!(requests[4].starts_with("POST /bucket/files/photos%281%29/large.bin?uploadId="));
+    assert!(requests[4].to_lowercase().contains("if-none-match: *"));
+    assert!(requests[5].starts_with("DELETE "));
+}
+
+#[tokio::test]
+async fn folder_retry_reuses_the_failed_key_and_queue_row_without_relisting() {
+    let (endpoint, seen, service) = server(vec![
+        response("200 OK", "<ListBucketResult/>", ""),
+        response("503 Service Unavailable", "", ""),
+        response("200 OK", "", ""),
+    ])
+    .await;
+    let local = tempfile::tempdir().unwrap();
+    let dir = local.path().join("folder");
+    let file = dir.join("note.md");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(&file, b"retry").unwrap();
+    let scheduler = batch::UploadScheduler::default();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let config = |id: &str| batch::BatchConfig {
+        profile: profile(&endpoint, "s3"),
+        compression: Compression::default(),
+        naming: "uuid".into(),
+        batch_id: id.into(),
+    };
+    let sink = events.clone();
+    let first = batch::run_with_retry(
+        vec![dir.to_str().unwrap().into()],
+        None,
+        config("first"),
+        scheduler.clone(),
+        move |event| sink.lock().unwrap().push(event),
+        |_| panic!("failed upload must not write history"),
+    )
+    .await;
+    assert_eq!(first.failed, 1);
+    let ticket = events
+        .lock()
+        .unwrap()
+        .last()
+        .unwrap()
+        .folder_retry
+        .clone()
+        .unwrap();
+    let mut changed = config("changed").profile;
+    changed.prefix = "other/".into();
+    assert!(folder::retry_key(&changed, file.to_str().unwrap(), &ticket).is_err());
+    let sink = events.clone();
+    let second = batch::run_with_retry(
+        vec![file.to_str().unwrap().into()],
+        Some(ticket),
+        config("retry"),
+        scheduler,
+        move |event| sink.lock().unwrap().push(event),
+        |uploaded| {
+            assert_eq!(uploaded.object_key, "files/folder/note.md");
+            Err("模拟本地写入失败".into())
+        },
+    )
+    .await;
+    assert_eq!(second.failed, 1);
+    service.await.unwrap();
+    let events = events.lock().unwrap();
+    assert!(events.iter().all(|event| event.task_id == "first:0"));
+    assert!(events.last().unwrap().folder_retry.is_none());
+    let requests = seen.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[1].lines().next(), requests[2].lines().next());
+    assert!(requests[2].contains("if-none-match: *"));
+}
+
+#[test]
+fn folder_kodo_token_forbids_overwrite_for_the_exact_key() {
+    use base64::Engine;
+    let p = profile("https://up.example.com", "qiniu");
+    let token = signing::qiniu_token(&p, "files/照片(1)/原图.jpg", 123, true).unwrap();
+    let policy: serde_json::Value = serde_json::from_slice(
+        &base64::engine::general_purpose::URL_SAFE
+            .decode(token.rsplit(':').next().unwrap())
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(policy["scope"], "bucket:files/照片(1)/原图.jpg");
+    assert_eq!(policy["insertOnly"], 1);
+}
+
+#[tokio::test]
+async fn folder_jpeg_compression_retains_exif_rotation_and_original_extension() {
+    use image::{
+        ImageDecoder, ImageEncoder,
+        codecs::jpeg::{JpegDecoder, JpegEncoder},
+    };
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("手机照片.JPEG");
+    let pixels = image::RgbImage::from_fn(192, 104, |x, y| {
+        let value = ((x * y + x + 127 * y) % 256) as u8;
+        image::Rgb([value, 255 - value, value / 3])
+    });
+    // TIFF header and one IFD entry, orientation 6 (rotate 90 degrees).
+    let exif = vec![
+        0x49, 0x49, 0x2a, 0, 8, 0, 0, 0, 1, 0, 0x12, 0x01, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0,
+    ];
+    let mut encoder = JpegEncoder::new_with_quality(std::fs::File::create(&path).unwrap(), 100);
+    encoder.set_exif_metadata(exif.clone()).unwrap();
+    encoder.encode_image(&pixels).unwrap();
+    let result = prepare::prepare_with_format(
+        &path,
+        &Compression {
+            enabled: true,
+            threshold: 0.0,
+            quality: 20,
+        },
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(result.name, "手机照片.JPEG");
+    assert!(result.size_bytes < std::fs::metadata(path).unwrap().len());
+    let output = std::io::BufReader::new(std::fs::File::open(&result.source_path).unwrap());
+    assert_eq!(
+        JpegDecoder::new(output).unwrap().exif_metadata().unwrap(),
+        Some(exif)
+    );
 }

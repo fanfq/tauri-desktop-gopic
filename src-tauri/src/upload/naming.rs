@@ -67,6 +67,16 @@ fn append(url: &mut Url, path: &str) -> Result<(), String> {
 }
 
 pub fn object_url(profile: &Profile, key: &str) -> Result<Url, String> {
+    let mut url = bucket_url(profile)?;
+    // SigV4 and the HTTP path must use the same encoding for literal parentheses,
+    // plus signs, percent signs and other characters in preserved file names.
+    let encoded = key.split('/').map(encode).collect::<Vec<_>>().join("/");
+    let base = url.path().strip_suffix('/').unwrap_or(url.path());
+    url.set_path(&format!("{base}/{encoded}"));
+    Ok(url)
+}
+
+pub fn bucket_url(profile: &Profile) -> Result<Url, String> {
     let mut url = endpoint(&profile.endpoint)?;
     if profile.path_style {
         append(&mut url, profile.bucket.trim())?;
@@ -79,7 +89,6 @@ pub fn object_url(profile: &Profile, key: &str) -> Result<Url, String> {
         url.set_host(Some(&host))
             .map_err(|_| "Bucket 不适用于虚拟主机地址".to_string())?;
     }
-    append(&mut url, key)?;
     Ok(url)
 }
 

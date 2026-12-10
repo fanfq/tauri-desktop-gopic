@@ -1,3 +1,7 @@
+import {
+  GalleryDisplaySwitch,
+  type GalleryDisplay,
+} from "../components/GalleryDisplaySwitch";
 import { ImagePreview } from "../components/ImagePreview";
 import { Select } from "../components/Select";
 import { useEffect, useState } from "react";
@@ -46,6 +50,7 @@ export function Gallery({
   notify: Notify;
 }) {
   const [extension, setExtension] = useState("");
+  const [display, setDisplay] = useState<GalleryDisplay>("grid");
   const [selected, setSelected] = useState<string[]>([]);
   const [menu, setMenu] = useState<string>();
   const [preview, setPreview] = useState<FileRecord>();
@@ -86,7 +91,10 @@ export function Gallery({
   return (
     <>
       {/* 工具栏与批量操作栏留在滚动区外，只有文件列表滚动。 */}
-      <div className="gallery-layout flex min-h-0 flex-1 w-full flex-col">
+      <div
+        data-display={display}
+        className="gallery-layout flex min-h-0 flex-1 w-full flex-col"
+      >
         <div className="gallery-toolbar flex shrink-0 justify-between gap-3 items-center mb-[21px] small-window:gap-[5px] small-window:flex-wrap">
           <div className="ui-inline flex items-center gap-2.5">
             <h2>
@@ -124,18 +132,7 @@ export function Gallery({
               {allSelected ? <CheckSquare size={16} /> : <Square size={16} />}
               {allSelected ? "取消全选" : "全选"}
             </button>
-            <button
-              className="icon-button"
-              aria-label="清空当前配置历史"
-              disabled={!items.length}
-              onClick={() =>
-                setDeleting(
-                  visibleFiles(images, profile?.id ?? "", "").map((x) => x.id),
-                )
-              }
-            >
-              <Trash size={19} />
-            </button>
+            <GalleryDisplaySwitch display={display} onChange={setDisplay} />
           </div>
         </div>
         <div

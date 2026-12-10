@@ -13,17 +13,32 @@ fn encode(path: &Path) -> Option<String> {
     if !path.metadata().ok()?.is_file() {
         return None;
     }
-    let mut reader = image::ImageReader::open(path)
+    let reader = image::ImageReader::open(path)
         .ok()?
         .with_guessed_format()
         .ok()?;
+    let bytes = resize(reader, 96)?;
+    Some(format!("data:image/jpeg;base64,{}", STANDARD.encode(bytes)))
+}
+
+pub(super) fn cover(bytes: Vec<u8>) -> Option<Vec<u8>> {
+    let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    resize(reader, 320)
+}
+
+fn resize<R: std::io::BufRead + std::io::Seek>(
+    mut reader: image::ImageReader<R>,
+    edge: u32,
+) -> Option<Vec<u8>> {
     let mut limits = image::Limits::default();
     // 缩略图是可选展示，超出解码预算时直接回退类型图标，不影响原文件上传。
     limits.max_alloc = Some(64 * 1024 * 1024);
     limits.max_image_width = Some(12_000);
     limits.max_image_height = Some(12_000);
     reader.limits(limits);
-    let pixels = reader.decode().ok()?.thumbnail(96, 96).to_rgba8();
+    let pixels = reader.decode().ok()?.thumbnail(edge, edge).to_rgba8();
     let mut rgb = image::RgbImage::new(pixels.width(), pixels.height());
     // 透明图片使用白底，避免 JPEG 缩略图出现黑色透明区域。
     for (x, y, pixel) in pixels.enumerate_pixels() {
@@ -39,7 +54,7 @@ fn encode(path: &Path) -> Option<String> {
     image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 75)
         .encode_image(&rgb)
         .ok()?;
-    Some(format!("data:image/jpeg;base64,{}", STANDARD.encode(bytes)))
+    Some(bytes)
 }
 
 #[cfg(test)]

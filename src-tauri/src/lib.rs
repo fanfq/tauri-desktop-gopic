@@ -28,6 +28,7 @@ pub fn run() {
             app.manage(Arc::new(store::Store::open(root)?));
             // 窗口与托盘共用文件并发额度，避免两个入口叠加占满内存和连接。
             app.manage(upload::batch::UploadScheduler::default());
+            app.manage(tokio::sync::Mutex::new(()));
             desktop::setup(app.handle())?;
             Ok(())
         })
@@ -41,6 +42,14 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_snapshot,
+            commands::list_cloud_objects,
+            commands::cloud_object_stats,
+            commands::cached_cloud_objects,
+            commands::cached_cloud_stats,
+            commands::cloud_object_cover,
+            commands::preview_cloud_object,
+            commands::delete_cloud_objects,
+            commands::export_cloud_objects,
             commands::save_settings,
             commands::upload_files,
             commands::delete_records,

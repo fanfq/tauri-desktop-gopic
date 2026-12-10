@@ -41,10 +41,10 @@ typedef void (*GoPicMenuCallback)(int action);
     NSArray<NSURL *> *urls = [[sender draggingPasteboard] readObjectsForClasses:@[[NSURL class]] options:@{NSPasteboardURLReadingFileURLsOnlyKey:@YES}];
     NSMutableArray *paths = [NSMutableArray array];
     for (NSURL *url in urls) {
-        BOOL directory = NO;
-        if ([[NSFileManager defaultManager] fileExistsAtPath:url.path isDirectory:&directory] && !directory) [paths addObject:url.path];
+        // 托盘传递原始路径，目录展开和判重由窗口共用的 Rust 队列负责。
+        if ([[NSFileManager defaultManager] fileExistsAtPath:url.path]) [paths addObject:url.path];
     }
-    return paths; // 用户已扩展范围：无扩展名和非图片文件也允许拖入。
+    return paths;
 }
 - (NSImage *)feedbackIcon:(NSString *)state {
     if ([state isEqualToString:@"idle"] && self.idleIcon) return self.idleIcon;
@@ -153,7 +153,7 @@ void gopic_install_status_drop(void *rawStatusItem, GoPicDropCallback onDrop, Go
     GoPicDropView *view = [[GoPicDropView alloc] initWithFrame:button.bounds];
     view.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;view->onDrop = onDrop;view->onMenu = onMenu;view.statusButton = button;
     view.idleIcon = [button.image copy];view.idleIcon.size = NSMakeSize(18,18);view.idleIcon.template = NO;
-    view.statusTooltip = @"GoPic：拖入文件上传";button.imagePosition = NSImageOnly;
+    view.statusTooltip = @"GoPic：拖入文件或文件夹上传";button.imagePosition = NSImageOnly;
     view.statusMenu = [[NSMenu alloc] initWithTitle:@"GoPic"];view.statusMenu.autoenablesItems = NO;
     NSArray *titles = @[@"最近上传：暂无上传记录",@"打开 GoPic",@"退出 GoPic"];
     for (NSInteger i=0;i<3;i++) {

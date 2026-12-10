@@ -1,5 +1,7 @@
 //! Upload orchestration. Transports know nothing about history or application state.
 pub mod batch;
+pub(crate) mod cloud;
+mod folder;
 mod naming;
 mod prepare;
 mod qiniu;
@@ -39,17 +41,39 @@ pub async fn upload_file(
     path: &Path,
     progress: impl Fn(u64, u64) + Send + Sync + 'static,
 ) -> Result<UploadedFile, String> {
+    upload_target(profile, compression, pattern, path, None, progress).await
+}
+
+/// A preallocated folder key bypasses file naming and requires a create-only write.
+async fn upload_target(
+    profile: &Profile,
+    compression: &Compression,
+    pattern: &str,
+    path: &Path,
+    folder_key: Option<&str>,
+    progress: impl Fn(u64, u64) + Send + Sync + 'static,
+) -> Result<UploadedFile, String> {
     validate(profile)?;
-    let prepared = prepare::prepare(path, compression).await?;
-    let uuid = uuid::Uuid::new_v4().simple().to_string();
-    let name = naming::object_name(
-        pattern,
-        &prepared.name,
-        &chrono::Local::now().format("%Y%m%d").to_string(),
-        &uuid[..6],
-        &uuid,
-    );
-    let key = naming::object_key(&profile.prefix, &name)?;
+    let create_only = folder_key.is_some();
+    let (prepared, key) = if let Some(key) = folder_key {
+        validate_folder_provider(profile)?;
+        (
+            prepare::prepare_with_format(path, compression, true).await?,
+            key.to_owned(),
+        )
+    } else {
+        let prepared = prepare::prepare(path, compression).await?;
+        let uuid = uuid::Uuid::new_v4().simple().to_string();
+        let name = naming::object_name(
+            pattern,
+            &prepared.name,
+            &chrono::Local::now().format("%Y%m%d").to_string(),
+            &uuid[..6],
+            &uuid,
+        );
+        let key = naming::object_key(&profile.prefix, &name)?;
+        (prepared, key)
+    };
     let progress: Progress = Arc::new(progress);
     progress(0, prepared.size_bytes);
     let client = Client::builder()
@@ -59,10 +83,26 @@ pub async fn upload_file(
         .build()
         .map_err(|_| "无法初始化网络客户端".to_string())?;
     let url = if profile.provider == "qiniu" {
-        qiniu::upload(&client, profile, &prepared, &key, progress.clone()).await?
+        qiniu::upload(
+            &client,
+            profile,
+            &prepared,
+            &key,
+            create_only,
+            progress.clone(),
+        )
+        .await?
     } else {
         // 缤纷云 S4 兼容 S3：复用 SigV4、流式 PUT 及分片失败清理。
-        s3::upload(&client, profile, &prepared, &key, progress.clone()).await?
+        s3::upload(
+            &client,
+            profile,
+            &prepared,
+            &key,
+            create_only,
+            progress.clone(),
+        )
+        .await?
     };
     progress(prepared.size_bytes, prepared.size_bytes);
     Ok(UploadedFile {
@@ -74,6 +114,15 @@ pub async fn upload_file(
         temporary: prepared.temporary,
         size_bytes: prepared.size_bytes,
     })
+}
+
+fn validate_folder_provider(profile: &Profile) -> Result<(), String> {
+    // COS/OSS 的专用防覆盖头在启用版本控制时会被忽略。
+    // 在能可靠验证其写入保护前拒绝此入口，避免静默覆盖。
+    if matches!(profile.provider.as_str(), "cos" | "oss") {
+        return Err("当前 COS/OSS 配置无法保证目录上传防覆盖，请选择支持条件写入的云服务".into());
+    }
+    Ok(())
 }
 
 fn validate(profile: &Profile) -> Result<(), String> {
@@ -172,6 +221,18 @@ async fn streaming_range_body(
         }
     });
     Ok(Body::wrap_stream(stream))
+}
+
+/// A conflict can arrive after listing, including when another client wins a race.
+async fn checked_write(
+    response: Response,
+    stage: &str,
+    create_only: bool,
+) -> Result<Response, String> {
+    if create_only && matches!(response.status().as_u16(), 409 | 412 | 614) {
+        return Err("云端已存在同名对象或发生并发冲突，已停止写入".into());
+    }
+    checked(response, stage).await
 }
 
 /// Error bodies may contain credentials/object names, so only return status and stage.

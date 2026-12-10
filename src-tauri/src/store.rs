@@ -6,13 +6,19 @@ use std::{
     fs::{self, File, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 pub struct Store {
     root: PathBuf,
     state: Mutex<Persisted>,
     cache_lock: Mutex<()>,
+    cover_generation: AtomicU64,
+    metadata_generation: AtomicU64,
+    metadata_sequence: AtomicU64,
 }
 impl Store {
     pub fn open(root: PathBuf) -> Result<Self, String> {
@@ -48,6 +54,9 @@ impl Store {
             root,
             state: Mutex::new(state),
             cache_lock: Mutex::new(()),
+            cover_generation: AtomicU64::new(0),
+            metadata_generation: AtomicU64::new(0),
+            metadata_sequence: AtomicU64::new(chrono::Utc::now().timestamp_micros().max(0) as u64),
         })
     }
     pub fn data(&self) -> Result<Persisted, String> {
@@ -84,7 +93,82 @@ impl Store {
     pub fn cache_dir(&self) -> PathBuf {
         self.root.join("cache")
     }
+    pub fn cover_generation(&self) -> u64 {
+        self.cover_generation.load(Ordering::Acquire)
+    }
+    /// 与清理操作共用锁，防止清理前开始的下载在清理后重新填充缓存。
+    pub(crate) fn save_cloud_cover(
+        &self,
+        generation: u64,
+        path: &Path,
+        bytes: &[u8],
+    ) -> Result<(), String> {
+        let _guard = self.cache_lock.lock().map_err(|_| "缓存操作锁异常")?;
+        if generation != self.cover_generation() {
+            return Err("本地缓存已清理".into());
+        }
+        atomic_write(path, bytes)
+    }
+    /// 同步开始时记录次序。较晚开始的同步成功后，较早的响应不能覆盖它。
+    pub(crate) fn cloud_metadata_stamp(&self) -> (u64, u64) {
+        (
+            self.metadata_generation.load(Ordering::Acquire),
+            self.metadata_sequence.fetch_add(1, Ordering::Relaxed),
+        )
+    }
+
+    pub(crate) fn read_cloud_metadata<T: serde::de::DeserializeOwned>(
+        &self,
+        path: &Path,
+    ) -> Option<T> {
+        let (_, value) = Self::read_metadata_entry(path)?;
+        Some(value)
+    }
+
+    fn read_metadata_entry<T: serde::de::DeserializeOwned>(path: &Path) -> Option<(u64, T)> {
+        if !path.symlink_metadata().ok()?.is_file() {
+            return None;
+        }
+        serde_json::from_slice(&fs::read(path).ok()?).ok()
+    }
+
+    pub(crate) fn save_cloud_metadata<T: serde::Serialize>(
+        &self,
+        (generation, sequence): (u64, u64),
+        path: &Path,
+        value: &T,
+    ) -> Result<(), String> {
+        let _guard = self.cache_lock.lock().map_err(|_| "缓存操作锁异常")?;
+        if generation != self.metadata_generation.load(Ordering::Acquire)
+            || Self::read_metadata_entry::<serde::de::IgnoredAny>(path)
+                .is_some_and(|(saved, _)| saved > sequence)
+        {
+            return Ok(());
+        }
+        let bytes = serde_json::to_vec(&(sequence, value)).map_err(|_| "无法序列化云端缓存")?;
+        atomic_write(path, &bytes)
+    }
+
+    pub(crate) fn invalidate_cloud_metadata(&self, cache_prefix: &str) {
+        let Ok(_guard) = self.cache_lock.lock() else {
+            return;
+        };
+        self.metadata_generation.fetch_add(1, Ordering::AcqRel);
+        if let Ok(entries) = fs::read_dir(self.cache_dir()) {
+            for entry in entries.flatten() {
+                if entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(cache_prefix)
+                {
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
+        }
+    }
+
     pub fn cache_summary(&self) -> Result<CacheSummary, String> {
+        let _guard = self.cache_lock.lock().map_err(|_| "缓存操作锁异常")?;
         let mut summary = CacheSummary {
             file_count: 0,
             total_bytes: 0,
@@ -229,6 +313,8 @@ impl Store {
             .cache_lock
             .lock()
             .map_err(|_| "缓存操作锁异常".to_string())?;
+        self.cover_generation.fetch_add(1, Ordering::AcqRel);
+        self.metadata_generation.fetch_add(1, Ordering::AcqRel);
         self.transaction(|data| {
             for f in &mut data.files {
                 f.cache_path = None;

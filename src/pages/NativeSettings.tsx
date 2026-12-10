@@ -293,7 +293,7 @@ export function NativeSettings({
           }
           description={
             confirm === "cache"
-              ? `将清除本机 ${cache.fileCount} 个缓存文件，保留上传历史和云端文件。`
+              ? `将清除本机 ${cache.fileCount} 个缓存文件，包括上传文件副本、云端封面和云端列表数据。上传历史和云端文件会保留。`
               : confirm === "history"
                 ? "将清除所有配置的本地上传历史，保留本地缓存和云端文件。"
                 : "导出的 JSON 文件包含所有云服务明文密钥，请保存到可信位置。"

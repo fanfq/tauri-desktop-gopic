@@ -5,6 +5,7 @@ import {
   WarningCircle,
   CloudArrowUp,
   Plus,
+  FolderOpen,
   File,
   Clock,
 } from "@phosphor-icons/react";
@@ -30,7 +31,7 @@ export function NativeUpload({
   tasks: UploadTask[];
   dragging: boolean;
   uploading: boolean;
-  onUpload: (paths: string[]) => Promise<void>;
+  onUpload: (paths: string[], retryTask?: UploadTask) => Promise<void>;
   onConfigure: () => void;
   onClear: () => void;
   notify: Notify;
@@ -39,6 +40,9 @@ export function NativeUpload({
   const canClear = canClearUploadQueue(tasks, uploading);
   const pick = () => {
     void native.pickFiles().then(onUpload).catch(onError);
+  };
+  const pickFolder = () => {
+    void native.pickFolders().then(onUpload).catch(onError);
   };
   return (
     <>
@@ -52,26 +56,41 @@ export function NativeUpload({
           </button>
         </Notice>
       )}
-      <button
+      <section
+        aria-label="上传文件和文件夹"
         className={`dropzone ${dragging ? "dragging" : ""}`}
-        onClick={pick}
-        disabled={uploading}
       >
         <span className="upload-symbol grid place-items-center w-[66px] h-[66px] bg-tint text-accent rounded-[16px] mb-5">
           <CloudArrowUp size={34} weight="duotone" />
         </span>
-        <h2>{dragging ? "松开鼠标，开始上传" : "拖拽文件到这里"}</h2>
-        <p>或点击选择文件，支持多文件上传</p>
-        <span className="button primary">
-          <Plus size={16} />
-          选择文件
-        </span>
+        <h2>{dragging ? "松开鼠标，开始上传" : "拖拽文件或文件夹到这里"}</h2>
+        <p>文件夹上传保留内部结构和文件名</p>
+        <div className="flex flex-wrap justify-center gap-2">
+          <button
+            type="button"
+            className="button primary"
+            onClick={pick}
+            disabled={uploading}
+          >
+            <Plus size={16} />
+            选择文件
+          </button>
+          <button
+            type="button"
+            className="button"
+            onClick={pickFolder}
+            disabled={uploading}
+          >
+            <FolderOpen size={16} />
+            选择文件夹
+          </button>
+        </div>
         <small>
           {uploading
             ? "当前批次上传中，请稍候"
             : "支持任意文件格式，仅图片可压缩"}
         </small>
-      </button>
+      </section>
       <section className="queue mt-[27px]">
         <div className="section-heading flex justify-between items-center gap-2.5">
           <h2>
@@ -172,6 +191,18 @@ export function NativeUpload({
                     </>
                   )}
                 </div>
+                {task.status === "error" && task.folderRetry && (
+                  <button
+                    type="button"
+                    className="text-button"
+                    disabled={uploading}
+                    onClick={() =>
+                      void onUpload([task.path], task).catch(onError)
+                    }
+                  >
+                    重试
+                  </button>
+                )}
                 {task.status === "done" && (
                   <button
                     className="icon-button"
@@ -195,7 +226,7 @@ export function NativeUpload({
         )}
       </section>
       <div className="page-footnote text-muted text-center text-[10px] mt-6 mb-2 leading-[1.8]">
-        文件也可以拖到 macOS 状态栏图标，快速上传。
+        文件和文件夹也可以拖到 macOS 状态栏图标。
       </div>
     </>
   );

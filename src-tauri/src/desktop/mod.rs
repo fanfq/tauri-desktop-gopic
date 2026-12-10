@@ -43,7 +43,7 @@ pub fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     });
     let builder = TrayIconBuilder::with_id("gopic")
         .menu(&menu)
-        .tooltip("GoPic：拖入文件上传")
+        .tooltip("GoPic：拖入文件或文件夹上传")
         .on_menu_event(|app, event| match event.id().as_ref() {
             "open" => show_main(app),
             "quit" => app.exit(0),
@@ -178,8 +178,10 @@ pub fn upload_finished(
                     String::new()
                 }
             )
-        } else {
+        } else if failed > 0 {
             format!("上传失败（{failed} 个文件）")
+        } else {
+            "GoPic：拖入文件或文件夹上传".into()
         };
         publish(app, visual, &tooltip, 3);
     }
@@ -208,7 +210,7 @@ fn publish(app: &AppHandle, visual: feedback::Visual, tooltip: &str, seconds: u6
                 .and_then(|mut f| f.reset(visual.revision))
         });
         if let Some(reset) = reset {
-            render(&app, reset, "GoPic：拖入文件上传");
+            render(&app, reset, "GoPic：拖入文件或文件夹上传");
         }
     });
 }
@@ -330,6 +332,7 @@ extern "C" fn receive_drop(json: *const std::ffi::c_char) {
                 profile_id,
                 uuid::Uuid::new_v4().to_string(),
                 true,
+                None,
             )
             .await
             {

@@ -1,3 +1,4 @@
+import { GallerySourceSwitch } from "../components/GallerySourceSwitch";
 import { CloudProviderCount } from "../components/CloudProviderCount";
 import { Select } from "../components/Select";
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -14,6 +15,7 @@ import {
 } from "@phosphor-icons/react";
 import { Modal, type Notify } from "../components/UI";
 import { Gallery } from "../pages/Gallery";
+import { NativeCloudGallery } from "../pages/NativeCloudGallery";
 import { CloudPage } from "../pages/Cloud";
 import { NativeSettings } from "../pages/NativeSettings";
 import { NativeUpload } from "../pages/NativeUpload";
@@ -40,6 +42,7 @@ export default function NativeApp() {
   const [page, setPage] = useState<Page>("upload");
   const [provider, setProvider] = useState<ProviderId>("r2");
   const [toast, setToast] = useState("");
+  const [cloudGallery, setCloudGallery] = useState(false);
   const [about, setAbout] = useState(false);
   const timeout = useRef<number | undefined>(undefined);
   const main = useRef<HTMLElement>(null);
@@ -53,6 +56,10 @@ export default function NativeApp() {
     main.current?.scrollTo(0, 0);
   }, [page, provider]);
   const app = useNativeApp(notify);
+  // 配置页打开时重读磁盘统计，汇总刚写入图床缓存的封面。
+  useEffect(() => {
+    if (page === "settings") void app.refresh().catch(app.report);
+  }, [page, app.refresh, app.report]);
   const snapshot = app.snapshot;
   const startupReady = Boolean(snapshot || app.error);
   useEffect(() => {
@@ -108,7 +115,12 @@ export default function NativeApp() {
               <button
                 className={`nav-item ${page === item.id ? "active" : ""}`}
                 disabled={app.mutating}
-                onClick={() => setPage(item.id)}
+                onClick={() => {
+                  if (item.id === "gallery" && page !== "gallery") {
+                    setCloudGallery(false);
+                  }
+                  setPage(item.id);
+                }}
               >
                 <item.icon
                   size={20}
@@ -174,6 +186,12 @@ export default function NativeApp() {
           </div>
           {(page === "upload" || page === "gallery") && (
             <div className="header-actions flex items-center gap-4 narrow:gap-2">
+              {page === "gallery" && (
+                <GallerySourceSwitch
+                  cloud={cloudGallery}
+                  onChange={setCloudGallery}
+                />
+              )}
               <Select
                 label="默认云服务"
                 variant="cloud"
@@ -212,18 +230,34 @@ export default function NativeApp() {
             />
           )}
           {page === "gallery" && (
-            <Gallery
-              images={files}
-              profile={active}
-              scene="normal"
-              notify={notify}
-              actions={{
-                copy: native.copy,
-                openCache: native.openCache,
-                remove,
-                export: exportFiles,
-              }}
-            />
+            <>
+              {cloudGallery ? (
+                <NativeCloudGallery
+                  key={JSON.stringify([
+                    active?.id,
+                    active?.bucket,
+                    active?.endpoint,
+                    active?.domain,
+                    active?.access,
+                  ])}
+                  profile={active}
+                  notify={notify}
+                />
+              ) : (
+                <Gallery
+                  images={files}
+                  profile={active}
+                  scene="normal"
+                  notify={notify}
+                  actions={{
+                    copy: native.copy,
+                    openCache: native.openCache,
+                    remove,
+                    export: exportFiles,
+                  }}
+                />
+              )}
+            </>
           )}
           {page === "cloud" && (
             <CloudPage

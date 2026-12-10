@@ -42,8 +42,9 @@ pub async fn upload_files(
     paths: Vec<String>,
     profile_id: String,
     batch_id: String,
+    retry: Option<FolderRetry>,
 ) -> Result<BatchResult, String> {
-    run_upload_batch(app, paths, profile_id, batch_id, false).await
+    run_upload_batch(app, paths, profile_id, batch_id, false, retry).await
 }
 
 /// 托盘与窗口入口共享配置快照、错误语义和缓存提交顺序。
@@ -53,6 +54,7 @@ pub async fn run_upload_batch(
     profile_id: String,
     batch_id: String,
     from_tray: bool,
+    retry: Option<FolderRetry>,
 ) -> Result<BatchResult, String> {
     let storage = store(&app);
     let data = storage.data()?;
@@ -76,8 +78,9 @@ pub async fn run_upload_batch(
         .state::<crate::upload::batch::UploadScheduler>()
         .inner()
         .clone();
-    let result = crate::upload::batch::run(
+    let result = crate::upload::batch::run_with_retry(
         paths,
+        retry,
         crate::upload::batch::BatchConfig {
             profile,
             compression: data.settings.compression,
@@ -212,4 +215,130 @@ pub fn set_launch_at_login(app: AppHandle, enabled: bool) -> Result<(), String> 
     }
     changed(&app);
     Ok(())
+}
+
+fn cloud_profile(app: &AppHandle, id: &str) -> Result<Profile, String> {
+    let profile = store(app)
+        .data()?
+        .settings
+        .profiles
+        .into_iter()
+        .find(|profile| profile.id == id)
+        .ok_or("云服务配置不存在")?;
+    profile.validate_upload()?;
+    Ok(profile)
+}
+
+#[tauri::command]
+pub async fn list_cloud_objects(
+    app: AppHandle,
+    profile_id: String,
+    prefix: String,
+    cursor: Option<String>,
+) -> Result<crate::upload::cloud::Page, String> {
+    use crate::upload::cloud;
+    let profile = cloud_profile(&app, &profile_id)?;
+    let storage = store(&app);
+    let stamp = storage.cloud_metadata_stamp();
+    let page = cloud::list(&profile, &prefix, cursor.as_deref(), false).await?;
+    // 首屏快照带云端分页标记，后续页继续按需加载。
+    if cursor.is_none() {
+        let path = cloud::metadata_path(&storage, &profile, "list", &prefix);
+        let _ = storage.save_cloud_metadata(stamp, &path, &page);
+    }
+    Ok(page)
+}
+
+#[tauri::command]
+pub fn cached_cloud_objects(
+    app: AppHandle,
+    profile_id: String,
+    prefix: String,
+) -> Result<Option<crate::upload::cloud::Page>, String> {
+    let profile = cloud_profile(&app, &profile_id)?;
+    let storage = store(&app);
+    let path = crate::upload::cloud::metadata_path(&storage, &profile, "list", &prefix);
+    Ok(storage.read_cloud_metadata(&path))
+}
+
+#[tauri::command]
+pub async fn cloud_object_stats(
+    app: AppHandle,
+    profile_id: String,
+    prefix: String,
+) -> Result<crate::upload::cloud::BucketStats, String> {
+    use crate::upload::cloud;
+    let profile = cloud_profile(&app, &profile_id)?;
+    let storage = store(&app);
+    let stamp = storage.cloud_metadata_stamp();
+    let result = cloud::stats(&profile, &prefix).await?;
+    let path = cloud::metadata_path(&storage, &profile, "stats", &prefix);
+    let _ = storage.save_cloud_metadata(stamp, &path, &result);
+    Ok(result)
+}
+
+#[tauri::command]
+pub fn cached_cloud_stats(
+    app: AppHandle,
+    profile_id: String,
+    prefix: String,
+) -> Result<Option<crate::upload::cloud::BucketStats>, String> {
+    let profile = cloud_profile(&app, &profile_id)?;
+    let storage = store(&app);
+    let path = crate::upload::cloud::metadata_path(&storage, &profile, "stats", &prefix);
+    Ok(storage.read_cloud_metadata(&path))
+}
+
+#[tauri::command]
+pub async fn cloud_object_cover(
+    app: AppHandle,
+    profile_id: String,
+    object: crate::upload::cloud::Object,
+) -> Result<String, String> {
+    let storage = store(&app);
+    let generation = storage.cover_generation();
+    let profile = cloud_profile(&app, &profile_id)?;
+    // 限制并发解码和网络下载。用同一把锁避免重复下载相同封面。
+    let _permit = app.state::<tokio::sync::Mutex<()>>().inner().lock().await;
+    crate::upload::cloud::cover(&storage, &profile, &object, generation)
+        .await
+        .map(|path| path.to_string_lossy().into_owned())
+}
+
+#[tauri::command]
+pub async fn preview_cloud_object(
+    app: AppHandle,
+    profile_id: String,
+    object: crate::upload::cloud::Object,
+) -> Result<String, String> {
+    crate::upload::cloud::preview(&cloud_profile(&app, &profile_id)?, &object).await
+}
+
+#[tauri::command]
+pub async fn export_cloud_objects(
+    app: AppHandle,
+    profile_id: String,
+    files: Vec<crate::upload::cloud::Object>,
+    destination: PathBuf,
+) -> Result<ExportResult, String> {
+    crate::upload::cloud::export(&cloud_profile(&app, &profile_id)?, &files, &destination).await
+}
+
+#[tauri::command]
+pub async fn delete_cloud_objects(
+    app: AppHandle,
+    profile_id: String,
+    keys: Vec<String>,
+) -> Result<Vec<(String, Option<String>)>, String> {
+    let profile = cloud_profile(&app, &profile_id)?;
+    let mut results = Vec::with_capacity(keys.len());
+    for key in keys {
+        let error = crate::upload::cloud::delete(&profile, &key).await.err();
+        results.push((key, error));
+    }
+    if results.iter().any(|(_, error)| error.is_none()) {
+        // 已删除文件不能在下一次打开时从旧的目录快照中短暂恢复。
+        store(&app).invalidate_cloud_metadata(&crate::upload::cloud::metadata_prefix(&profile));
+    }
+    Ok(results)
 }

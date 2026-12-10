@@ -157,3 +157,71 @@ test("queue clear eligibility requires settled tasks and an idle batch", async (
     );
   }
 });
+
+test("cloud preview lists bucket root and separates nested objects", async () => {
+  const { cloudPreviewDirectory } =
+    await import("../src/preview/cloud-gallery.ts");
+  const root = cloudPreviewDirectory("r2-main", "");
+  assert.deepEqual(root.folders, ["archive", "images", "shared"]);
+  assert.ok(root.files.some((item) => item.name === "封面.jpg"));
+  assert.ok(!root.files.some((item) => item.name === "山间湖泊.jpg"));
+  assert.ok(
+    cloudPreviewDirectory("r2-main", "images/").files.some(
+      (item) => item.name === "山间湖泊.jpg",
+    ),
+  );
+  assert.deepEqual(cloudPreviewDirectory("s3-main", ""), {
+    folders: ["images"],
+    files: [],
+  });
+});
+
+test("cloud preview excludes deleted objects from files and folder listings", async () => {
+  const { cloudPreviewDirectory } =
+    await import("../src/preview/cloud-gallery.ts");
+  const deleted = new Set([
+    "r2-main:封面.jpg",
+    "r2-main:archive/2025/素材备份.zip",
+  ]);
+  const root = cloudPreviewDirectory("r2-main", "", deleted);
+  assert.deepEqual(root.folders, ["images", "shared"]);
+  assert.deepEqual(
+    root.files.map(({ name }) => name),
+    ["活动素材.webp", "产品说明.pdf"],
+  );
+});
+
+test("cloud bucket totals include nested files and exclude deleted objects", async () => {
+  const { cloudPreviewBucketStats } =
+    await import("../src/preview/cloud-gallery.ts");
+  const original = cloudPreviewBucketStats("r2-main");
+  assert.equal(original.count, 16);
+  const afterDelete = cloudPreviewBucketStats(
+    "r2-main",
+    new Set(["r2-main:archive/2025/素材备份.zip", "s3-main:photo-7"]),
+  );
+  assert.equal(afterDelete.count, 15);
+  assert.equal(
+    original.bytes - afterDelete.bytes,
+    Math.round(18.6 * 1024 ** 2),
+  );
+  assert.equal(cloudPreviewBucketStats("s3-main").count, 1);
+});
+
+test("cloud directory totals include descendants and exclude sibling prefixes", async () => {
+  const { cloudPreviewBucketStats } =
+    await import("../src/preview/cloud-gallery.ts");
+  const nested = { count: 1, bytes: Math.round(18.6 * 1024 ** 2) };
+  assert.deepEqual(
+    cloudPreviewBucketStats("r2-main", undefined, "archive/"),
+    nested,
+  );
+  assert.deepEqual(
+    cloudPreviewBucketStats("r2-main", undefined, "archive/2025/"),
+    nested,
+  );
+  assert.equal(
+    cloudPreviewBucketStats("r2-main", undefined, "images/").count,
+    11,
+  );
+});

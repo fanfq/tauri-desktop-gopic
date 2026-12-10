@@ -37,6 +37,18 @@ pub fn s3_headers(
     content_type: &str,
     timestamp: &str,
 ) -> Result<HeaderMap, String> {
+    s3_headers_with_condition(profile, method, url, length, content_type, timestamp, false)
+}
+
+pub(super) fn s3_headers_with_condition(
+    profile: &Profile,
+    method: &str,
+    url: &Url,
+    length: u64,
+    content_type: &str,
+    timestamp: &str,
+    create_only: bool,
+) -> Result<HeaderMap, String> {
     let date = timestamp.get(..8).ok_or("签名时间格式无效")?;
     let host = match url.port() {
         Some(port) => format!("{}:{port}", url.host_str().unwrap_or_default()),
@@ -50,6 +62,9 @@ pub fn s3_headers(
     ]);
     if !content_type.is_empty() {
         fields.insert("content-type", content_type.to_string());
+    }
+    if create_only {
+        fields.insert("if-none-match", "*".into());
     }
     let canonical_headers = fields
         .iter()
@@ -97,11 +112,21 @@ pub fn s3_headers(
     Ok(result)
 }
 
-pub fn qiniu_token(profile: &Profile, key: &str, deadline: i64) -> Result<String, String> {
-    let policy = serde_json::to_vec(
-        &serde_json::json!({"scope":format!("{}:{key}",profile.bucket.trim()),"deadline":deadline}),
-    )
-    .map_err(|_| "无法生成上传策略")?;
+pub(super) fn qiniu_token(
+    profile: &Profile,
+    key: &str,
+    deadline: i64,
+    create_only: bool,
+) -> Result<String, String> {
+    let mut policy = serde_json::json!({
+        "scope": format!("{}:{key}", profile.bucket.trim()),
+        "deadline": deadline,
+    });
+    // The same scoped token protects form uploads and the final mkfile request.
+    if create_only {
+        policy["insertOnly"] = 1.into();
+    }
+    let policy = serde_json::to_vec(&policy).map_err(|_| "无法生成上传策略")?;
     let encoded = URL_SAFE.encode(policy);
     let mut mac = Hmac::<sha1::Sha1>::new_from_slice(profile.secret.trim().as_bytes())
         .map_err(|_| "无法初始化 Kodo 签名")?;

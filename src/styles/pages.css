@@ -127,6 +127,34 @@
   .image-card.selected {
     @apply border-accent shadow-[0_0_0_1px_var(--primary)];
   }
+  /* 列表沿用同一个文件卡片和操作菜单，避免切换时丢失选中状态。 */
+  .gallery-layout[data-display="list"] .gallery-grid {
+    @apply grid-cols-1 gap-2;
+  }
+  .gallery-layout[data-display="list"] article.image-card {
+    @apply flex min-h-[64px] items-center pl-9;
+  }
+  .gallery-layout[data-display="list"] .image-cover {
+    @apply static h-[46px] w-[56px] shrink-0 overflow-visible rounded-[5px];
+  }
+  .gallery-layout[data-display="list"] .image-cover .image-open,
+  .gallery-layout[data-display="list"] .image-cover .file-cover {
+    @apply overflow-hidden rounded-[5px];
+  }
+  .gallery-layout[data-display="list"] .select-image {
+    @apply left-2 top-1/2 -translate-y-1/2;
+  }
+  .gallery-layout[data-display="list"] .image-format,
+  .gallery-layout[data-display="list"] .file-cover > span:not(:only-child),
+  .gallery-layout[data-display="list"] .broken-photo > span {
+    @apply hidden;
+  }
+  .gallery-layout[data-display="list"] .file-cover svg {
+    @apply h-6 w-6;
+  }
+  .gallery-layout[data-display="list"] .image-meta {
+    @apply min-w-0 flex-1;
+  }
   .image-open img {
     @apply w-full h-full object-cover block [transition:transform_0.25s];
   }

@@ -16,14 +16,22 @@ pub(super) async fn upload(
     profile: &Profile,
     file: &Prepared,
     key: &str,
+    create_only: bool,
     progress: Progress,
 ) -> Result<String, String> {
     let url = naming::object_url(profile, key)?;
     if file.size_bytes > MULTIPART_THRESHOLD {
-        multipart(client, profile, file, &url, progress).await?;
+        multipart(client, profile, file, &url, create_only, progress).await?;
     } else {
         let body = streaming_body(&file.source_path, file.size_bytes, progress).await?;
-        let headers = headers(profile, "PUT", &url, file.size_bytes, &file.content_type)?;
+        let headers = headers(
+            profile,
+            "PUT",
+            &url,
+            file.size_bytes,
+            &file.content_type,
+            create_only,
+        )?;
         let response = client
             .put(url.clone())
             .headers(headers)
@@ -31,7 +39,7 @@ pub(super) async fn upload(
             .send()
             .await
             .map_err(network_error)?;
-        checked(response, "S3 上传").await?;
+        super::checked_write(response, "S3 上传", create_only).await?;
     }
     naming::public_url(profile, key, Some(&url))
 }
@@ -42,14 +50,16 @@ fn headers(
     url: &Url,
     length: u64,
     content_type: &str,
+    create_only: bool,
 ) -> Result<reqwest::header::HeaderMap, String> {
-    signing::s3_headers(
+    signing::s3_headers_with_condition(
         profile,
         method,
         url,
         length,
         content_type,
         &chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string(),
+        create_only,
     )
 }
 async fn request(
@@ -59,6 +69,7 @@ async fn request(
     url: Url,
     bytes: Vec<u8>,
     content_type: &str,
+    create_only: bool,
 ) -> Result<Response, String> {
     let headers = headers(
         profile,
@@ -66,6 +77,7 @@ async fn request(
         &url,
         bytes.len() as u64,
         content_type,
+        create_only,
     )?;
     client
         .request(method, url)
@@ -81,6 +93,7 @@ async fn multipart(
     profile: &Profile,
     file: &Prepared,
     url: &Url,
+    create_only: bool,
     progress: Progress,
 ) -> Result<(), String> {
     // S3 permits at most 10,000 parts. Grow part size for large arbitrary files,
@@ -99,6 +112,7 @@ async fn multipart(
         create_url,
         Vec::new(),
         &file.content_type,
+        false,
     )
     .await?;
     let body = response_text(checked(response, "S3 创建分片上传").await?).await?;
@@ -113,12 +127,31 @@ async fn multipart(
         return Err("S3 分片响应缺少 UploadId".into());
     }
     let upload_id = created.upload_id;
-    let result = transfer_parts(client, profile, file, url, &upload_id, part_size, progress).await;
+    let result = transfer_parts(
+        client,
+        profile,
+        file,
+        url,
+        &upload_id,
+        part_size,
+        create_only,
+        progress,
+    )
+    .await;
     if result.is_err() {
         let mut abort = url.clone();
         abort.query_pairs_mut().append_pair("uploadId", &upload_id);
         // Wait for in-flight requests before aborting so no late part recreates storage.
-        let _ = request(client, profile, Method::DELETE, abort, Vec::new(), "").await;
+        let _ = request(
+            client,
+            profile,
+            Method::DELETE,
+            abort,
+            Vec::new(),
+            "",
+            false,
+        )
+        .await;
     }
     result
 }
@@ -130,6 +163,7 @@ async fn transfer_parts(
     url: &Url,
     upload_id: &str,
     part_size: u64,
+    create_only: bool,
     progress: Progress,
 ) -> Result<(), String> {
     let progress = multipart_progress(file.size_bytes, progress);
@@ -153,7 +187,8 @@ async fn transfer_parts(
             let progress = progress.clone();
             in_flight.push(async move {
                 let body = streaming_range_body(&file.source_path, start, length, progress).await?;
-                let headers = headers(profile, "PUT", &part_url, length, &file.content_type)?;
+                let headers =
+                    headers(profile, "PUT", &part_url, length, &file.content_type, false)?;
                 let response = client
                     .put(part_url)
                     .headers(headers)
@@ -209,9 +244,12 @@ async fn transfer_parts(
         complete,
         xml.into_bytes(),
         "application/xml",
+        // Parts are private to the upload ID. Only completion publishes the object.
+        create_only,
     )
     .await?;
-    let body = response_text(checked(response, "S3 合并分片").await?).await?;
+    let body =
+        response_text(super::checked_write(response, "S3 合并分片", create_only).await?).await?;
     // CompleteMultipartUpload may return an embedded error after a 200 response.
     let mut reader = quick_xml::Reader::from_str(&body);
     loop {

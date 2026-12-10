@@ -224,6 +224,14 @@ pub struct BatchResult {
     pub records: Vec<FileRecord>,
     pub failed: usize,
 }
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FolderRetry {
+    pub task_id: String,
+    pub object_key: String,
+    pub destination: String,
+}
+
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UploadProgress {
@@ -239,4 +247,6 @@ pub struct UploadProgress {
     pub record_id: Option<String>,
     /// 本机生成的小尺寸 JPEG，不包含任意文件读取 URL。
     pub thumbnail: Option<String>,
+    /// 只有已分配云端路径、且写入尚未确认的目录文件可原位重试。
+    pub folder_retry: Option<FolderRetry>,
 }

@@ -57,6 +57,8 @@ impl Feedback {
             Status::Uploading
         } else if self.succeeded > 0 && !self.clipboard_failed {
             Status::Success
+        } else if self.succeeded == 0 && self.failed == 0 && !self.clipboard_failed {
+            Status::Idle
         } else {
             Status::Error
         };
